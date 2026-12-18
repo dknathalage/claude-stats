@@ -8,27 +8,74 @@ import (
 	"time"
 )
 
-// Filter narrows the sessions a query looks at.
+// Filter narrows the sessions a query looks at. Time bounds cut by when
+// events happened, not by session: a long session contributes only the days
+// that fall inside the window.
 type Filter struct {
-	Days    int    // only sessions active in the last N days; 0 = all
+	Days    int    // only the last N calendar days, today included; 0 = no limit
+	Since   string // YYYY-MM-DD, inclusive
+	Until   string // YYYY-MM-DD, exclusive
 	Project string // matches project name or a substring of the cwd
 }
 
-func (f Filter) apply(sessions []*Session) []*Session {
-	cutoff := time.Time{}
+func (f Filter) bounds() (from, to string) {
+	from, to = f.Since, f.Until
 	if f.Days > 0 {
-		cutoff = time.Now().AddDate(0, 0, -f.Days)
+		d := time.Now().AddDate(0, 0, -(f.Days - 1)).Format("2006-01-02")
+		if d > from {
+			from = d
+		}
 	}
+	return from, to
+}
+
+func (f Filter) describe() string {
+	from, to := f.bounds()
+	w := "all time"
+	switch {
+	case from != "" && to != "":
+		w = from + " to " + to + " (exclusive)"
+	case from != "":
+		w = "since " + from
+	case to != "":
+		w = "before " + to
+	}
+	if f.Project != "" {
+		w += ", project " + f.Project
+	}
+	return w
+}
+
+func (f Filter) apply(sessions []*Session) []*Session {
+	from, to := f.bounds()
 	p := strings.ToLower(f.Project)
 	var out []*Session
 	for _, s := range sessions {
-		if s.End.Before(cutoff) {
-			continue
-		}
 		if p != "" && strings.ToLower(s.Project) != p && !strings.Contains(strings.ToLower(s.Cwd), p) {
 			continue
 		}
-		out = append(out, s)
+		if from == "" && to == "" {
+			out = append(out, s)
+			continue
+		}
+		ns := *s
+		ns.Main = window(s.Main, from, to)
+		ns.Subagents = nil
+		for _, sub := range s.Subagents {
+			if w := window(sub, from, to); w != nil {
+				ns.Subagents = append(ns.Subagents, w)
+			}
+		}
+		if ns.Main == nil {
+			if len(ns.Subagents) == 0 {
+				continue
+			}
+			ns.Main = newThread(s.Main.ID)
+		}
+		ns.Start, ns.End = time.Time{}, time.Time{}
+		ns.rollup(0)
+		ns.Live = s.Live
+		out = append(out, &ns)
 	}
 	return out
 }
@@ -112,13 +159,7 @@ type Insights struct {
 func buildInsights(all []*Session, f Filter) Insights {
 	sessions := f.apply(all)
 	var in Insights
-	in.Window = "all time"
-	if f.Days > 0 {
-		in.Window = fmt.Sprintf("last %d days", f.Days)
-	}
-	if f.Project != "" {
-		in.Window += ", project " + f.Project
-	}
+	in.Window = f.describe()
 
 	tools := map[string]*ToolStat{}
 	bash := map[string]*ToolStat{}

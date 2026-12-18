@@ -17,10 +17,18 @@ Requires Go 1.26+. No dependencies beyond the standard library.
 | `claude-stats insights --days 14 [--project X]` | efficiency insights as JSON |
 | `claude-stats sessions --sort tokens` | sessions as JSON |
 | `claude-stats session <id>` | one session + subagents as JSON |
-| `claude-stats mcp` | MCP server on stdio for Claude |
+| `claude-stats compare --at 2026-12-17` | before/after a change, rates per active hour |
+| `claude-stats commands --match 'cargo build'` | the actual Bash calls behind a pattern |
+| `claude-stats subagent-runs --sort wait` | costliest subagent runs and what filled their context |
+| `claude-stats interrupts` | what Claude was doing at each interrupt, what you said next |
+| `claude-stats mcp` | MCP server on stdio for Claude (all of the above as tools) |
+
+Every command takes `--days N`, `--since DATE`, `--until DATE` and `--project NAME`.
+Time filters cut by when events happened, not by session.
+History that a forked session copies from its parent is counted once.
 
 HTTP API (while the dashboard runs, 127.0.0.1 only): `/api/overview`,
-`/api/insights`, `/api/sessions`, `/api/session?id=` — all accept `days` and `project`.
+`/api/insights`, `/api/sessions`, `/api/session?id=` — all accept `days`, `since`, `until` and `project`.
 
 ## Let Claude use it
 

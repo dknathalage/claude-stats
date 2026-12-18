@@ -34,6 +34,13 @@ Usage:
   claude-stats insights      print efficiency insights as JSON (for Claude / scripts)
   claude-stats sessions      print sessions as JSON
   claude-stats session ID    print one session, with its subagents, as JSON
+  claude-stats compare --at YYYY-MM-DD [--days N]
+                             before/after a change: rates per active hour, shell time movers
+  claude-stats commands --match REGEX [--sort slowest|recent|errors]
+                             the actual Bash calls behind a pattern, with timing and errors
+  claude-stats subagent-runs [--type T] [--sort tokens|active|errors|wait]
+                             costliest subagent runs: waiting calls, what filled their context
+  claude-stats interrupts    what Claude was doing at each interrupt, and what the user said next
   claude-stats mcp           run as an MCP server on stdio
 
 Flags (any subcommand):
@@ -52,10 +59,15 @@ func main() {
 	port := fs.Int("port", 0, "dashboard: port to serve on (0 picks a free one)")
 	noOpen := fs.Bool("no-open", false, "dashboard: do not open the browser")
 	live := fs.Duration("live", 5*time.Minute, "a session with activity this recent counts as current")
-	days := fs.Int("days", 14, "only sessions active in the last N days (0 = all)")
+	days := fs.Int("days", 14, "only events in the last N calendar days, today included (0 = no limit)")
 	project := fs.String("project", "", "only sessions whose project name or cwd matches")
-	limit := fs.Int("limit", 25, "sessions: max rows")
-	order := fs.String("sort", "recent", "sessions: recent | tokens | active")
+	since := fs.String("since", "", "only events on or after this local date (YYYY-MM-DD)")
+	until := fs.String("until", "", "only events before this local date (YYYY-MM-DD)")
+	limit := fs.Int("limit", 0, "max rows (default depends on the command)")
+	order := fs.String("sort", "", "sort order (see each command)")
+	at := fs.String("at", "", "compare: the date the change took effect (YYYY-MM-DD)")
+	match := fs.String("match", ".", "commands: regex over the command text or its group key")
+	agentType := fs.String("type", "", "subagent-runs: only this agent type")
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, usageText)
 		fs.PrintDefaults()
@@ -72,7 +84,7 @@ func main() {
 	}
 
 	st := &store{root: *root, live: *live, cache: map[string]*cached{}}
-	f := Filter{Days: *days, Project: *project}
+	f := Filter{Days: *days, Since: *since, Until: *until, Project: *project}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 
@@ -95,6 +107,22 @@ func main() {
 			log.Fatal(err)
 		}
 		enc.Encode(res)
+	case "compare":
+		c, err := compare(st.load(), *at, *days, *project)
+		if err != nil {
+			log.Fatal(err)
+		}
+		enc.Encode(c)
+	case "commands":
+		r, err := commands(st.load(), f, *match, *order, *limit)
+		if err != nil {
+			log.Fatal(err)
+		}
+		enc.Encode(r)
+	case "subagent-runs":
+		enc.Encode(subagentRuns(st.load(), f, *agentType, *order, *limit))
+	case "interrupts":
+		enc.Encode(interrupts(st.load(), f, *limit))
 	case "mcp":
 		runMCP(st)
 	case "help", "-h", "--help":
@@ -109,8 +137,9 @@ func main() {
 }
 
 func filterFrom(r *http.Request) Filter {
-	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
-	return Filter{Days: days, Project: r.URL.Query().Get("project")}
+	q := r.URL.Query()
+	days, _ := strconv.Atoi(q.Get("days"))
+	return Filter{Days: days, Since: q.Get("since"), Until: q.Get("until"), Project: q.Get("project")}
 }
 
 func serve(st *store, port int, open bool) {
@@ -255,14 +284,36 @@ func (st *store) load() []*Session {
 		}
 	}
 
+	// History a fork copied from its parent is counted by the parent when its
+	// transcript is on disk, otherwise by exactly one fork (the lowest id).
+	onDisk := map[string]bool{}
+	for _, c := range st.cache {
+		onDisk[c.session.ID] = true
+	}
+	owner := map[string]string{}
+	for _, c := range st.cache {
+		for sid := range c.session.inherited {
+			if !onDisk[sid] && (owner[sid] == "" || c.session.ID < owner[sid]) {
+				owner[sid] = c.session.ID
+			}
+		}
+	}
+
 	out := make([]*Session, 0, len(st.cache))
 	for _, c := range st.cache {
-		s := c.session
+		var extra []*Thread
+		for sid, t := range c.session.inherited {
+			if owner[sid] == c.session.ID {
+				extra = append(extra, t)
+			}
+		}
+		s := *c.session // copy: earlier callers may still hold the previous one
+		s.Main = combine(s.own, extra...)
+		s.rollup(st.live)
 		if s.Tokens.Total() == 0 {
 			continue // empty or never-answered sessions
 		}
-		s.Live = time.Since(s.End) < st.live
-		out = append(out, s)
+		out = append(out, &s)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].End.After(out[j].End) })
 	return out
